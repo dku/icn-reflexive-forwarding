@@ -26,11 +26,18 @@ mkdir -p "$HOME"
 pkill -f "apps-go/ndnd" 2>/dev/null || true
 pkill -f "apps-go/rf-" 2>/dev/null || true
 pkill -f "ndn-reflexive/build-nfd/bin/nfd" 2>/dev/null || true
+# Previous aborted runs may have orphaned an ndnd that still holds the
+# interop TCP port; reclaim it.
+for pid in $(lsof -tiTCP:16363 -sTCP:LISTEN 2>/dev/null); do
+  kill "$pid" 2>/dev/null || true
+done
 rm -f "$NDND_SOCK" "$NFD_SOCK" "$WORK/ndnd-interop.log" "$WORK/nfd-interop.log" "$WORK/interop-consumer.log" "$WORK/interop-producer.log"
 sleep 0.3
 
 cleanup() {
   kill "$PRODUCER_PID" "$NDND_PID" "$NFD_PID" 2>/dev/null || true
+  pkill -f "$NDND_BIN" 2>/dev/null || true
+  pkill -f "$PRODUCER_BIN" 2>/dev/null || true
 }
 trap cleanup EXIT
 NDND_PID=""
@@ -67,7 +74,12 @@ EOF
 (cd "$NDND_ROOT" && go build -o "$NDND_BIN" ./cmd/ndnd)
 (cd "$NDND_ROOT" && go build -o "$PRODUCER_BIN" ./apps/rfproducer)
 export PKG_CONFIG_PATH="$ROOT/install/lib/pkgconfig"
-clang++ -std=c++17 $(pkg-config --cflags libndn-cxx) "$ROOT/apps/rf-interop-consumer.cpp" $(pkg-config --libs libndn-cxx) -o "$CONSUMER_BIN"
+# The build may run under Rosetta (e.g. an x86_64 GNU make spawns translated
+# shells, and the universal clang then defaults to the x86_64 target); force
+# the native architecture so we link against the native libraries.
+CLANG_ARCH=""
+[ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = "1" ] && CLANG_ARCH="-arch arm64"
+clang++ $CLANG_ARCH -std=c++17 $(pkg-config --cflags libndn-cxx) "$ROOT/apps/rf-interop-consumer.cpp" $(pkg-config --libs libndn-cxx) -o "$CONSUMER_BIN"
 
 echo "== starting ndnd (TCP 16363) =="
 "$NDND_BIN" fw run "$NDND_CONF" > "$WORK/ndnd-interop.log" 2>&1 &
