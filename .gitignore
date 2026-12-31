@@ -1,0 +1,17 @@
+# build trees and install prefix
+build/
+install/
+build-*/
+apps-go/
+apps/rf-consumer
+apps/rf-producer
+apps/rf-interop-consumer
+
+# editor and OS noise
+.DS_Store
+*.swp
+*~
+
+# test scratch
+/tmp/
+*.log

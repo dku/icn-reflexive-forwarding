@@ -1,0 +1,356 @@
+diff --git a/daemon/fw/forwarder-counters.hpp b/daemon/fw/forwarder-counters.hpp
+index c1242e1..27102f2 100644
+--- a/daemon/fw/forwarder-counters.hpp
++++ b/daemon/fw/forwarder-counters.hpp
+@@ -49,6 +49,12 @@ public:
+ 
+   PacketCounter nCsHits;
+   PacketCounter nCsMisses;
++
++  // Reflexive Forwarding (draft-irtf-icnrg-reflexive-forwarding)
++  PacketCounter nInTriggerInterests;
++  PacketCounter nInReflexiveInterests;
++  PacketCounter nOutReflexiveInterests;
++  PacketCounter nProhibitedReflexiveNacks;
+ };
+ 
+ } // namespace nfd
+diff --git a/daemon/fw/forwarder.cpp b/daemon/fw/forwarder.cpp
+index a888a26..5aee80d 100644
+--- a/daemon/fw/forwarder.cpp
++++ b/daemon/fw/forwarder.cpp
+@@ -35,6 +35,9 @@
+ 
+ #include <ndn-cxx/lp/pit-token.hpp>
+ #include <ndn-cxx/lp/tags.hpp>
++#include <ndn-cxx/reflexive-forwarding.hpp>
++
++#include <set>
+ 
+ namespace nfd {
+ 
+@@ -152,7 +155,18 @@ Forwarder::onIncomingInterest(const Interest& interest, const FaceEndpoint& ingr
+   }
+ 
+   // is pending?
+-  if (!pitEntry->hasInRecords()) {
++  const bool isReflexiveInterest = ndn::reflexive::isReflexiveInterest(interest);
++  if (isReflexiveInterest) {
++    ++m_counters.nInReflexiveInterests;
++  }
++  if (ndn::reflexive::isTriggerInterest(interest)) {
++    ++m_counters.nInTriggerInterests;
++  }
++
++  // A Reflexive Interest is not answered from the CS (draft Section 4.6 step 1
++  // leaves this optional; skipping it also keeps Reflexive Data out of the
++  // caching path for the short-lived exchange semantics).
++  if (!pitEntry->hasInRecords() && !isReflexiveInterest) {
+     m_cs.find(interest,
+               [=] (const Interest& i, const Data& d) { onContentStoreHit(i, ingress, pitEntry, d); },
+               [=] (const Interest& i) { onContentStoreMiss(i, ingress, pitEntry); });
+@@ -202,6 +216,28 @@ Forwarder::onContentStoreMiss(const Interest& interest, const FaceEndpoint& ingr
+   auto lastExpiryFromNow = lastExpiring->getExpiry() - time::steady_clock::now();
+   this->setExpiryTimer(pitEntry, time::duration_cast<time::milliseconds>(lastExpiryFromNow));
+ 
++  // Reflexive Forwarding (draft-irtf-icnrg-reflexive-forwarding Section 4.6):
++  // a Trigger Interest carrying a Reflexive Name Prefix creates a template PIT
++  // entry keyed by the RNP, recording this PIT entry as a potential reverse
++  // path for future Reflexive Interests.
++  if (ndn::reflexive::isTriggerInterest(interest)) {
++    const auto& name = interest.getName();
++    pitEntry->setReflexivePrefix(name[-1]);
++    m_reflexiveTable.addTrigger(name[-1], pitEntry);
++    NFD_LOG_DEBUG("onContentStoreMiss interest=" << interest.getName()
++                  << " nonce=" << interest.getNonce() << " reflexive-template-add"
++                  << " rnp=" << name[-1].toUri());
++  }
++
++  // A Reflexive Interest is forwarded along the recorded reverse path instead
++  // of consulting the FIB and the forwarding strategy. If no matching template
++  // exists, fall through and process it as a normal Interest.
++  if (ndn::reflexive::isReflexiveInterest(interest)) {
++    if (this->forwardReflexiveInterest(interest, ingress, pitEntry)) {
++      return;
++    }
++  }
++
+   // has NextHopFaceId?
+   auto nextHopTag = interest.getTag<lp::NextHopFaceIdTag>();
+   if (nextHopTag != nullptr) {
+@@ -273,12 +309,89 @@ Forwarder::onOutgoingInterest(const Interest& interest, Face& egress,
+   return &*it;
+ }
+ 
++bool
++Forwarder::forwardReflexiveInterest(const Interest& interest, const FaceEndpoint& ingress,
++                                    const shared_ptr<pit::Entry>& pitEntry)
++{
++  const Name& name = interest.getName();
++  BOOST_ASSERT(!name.empty() && name[0].isReflexive());
++
++  // Locate the template PIT entry for this Reflexive Name Prefix
++  // (draft Section 4.6 step 2).
++  auto* tmpl = m_reflexiveTable.find(name[0]);
++  if (tmpl == nullptr) {
++    NFD_LOG_DEBUG("forwardReflexiveInterest interest=" << interest.getName()
++                  << " nonce=" << interest.getNonce() << " no-template -> normal-processing");
++    return false;
++  }
++
++  auto triggers = tmpl->getLiveTriggers();
++  if (triggers.empty()) {
++    return false;
++  }
++
++  // Lifetime inflation (draft Section 6.1.2): extend each Trigger Interest
++  // PIT entry so that its remaining lifetime is at least 1.5 * IL_r.
++  const auto now = time::steady_clock::now();
++  const auto inflation =
++    time::milliseconds(interest.getInterestLifetime().count() * 3 / 2);
++  for (const auto& trigger : triggers) {
++    auto lastExpiring = std::max_element(trigger->in_begin(), trigger->in_end(),
++                                         [] (const auto& a, const auto& b) {
++                                           return a.getExpiry() < b.getExpiry();
++                                         });
++    if (lastExpiring == trigger->in_end()) {
++      continue;
++    }
++    auto remaining = std::max(0_ms,
++                              time::duration_cast<time::milliseconds>(
++                                lastExpiring->getExpiry() - now));
++    this->setExpiryTimer(trigger, std::max(remaining, inflation));
++  }
++
++  // Forward the Reflexive Interest over the recorded ingress face(s) of the
++  // Trigger Interest (draft Section 4.6 steps 3 and 4), bypassing FIB/strategy.
++  std::set<Face*> faces;
++  for (const auto& trigger : triggers) {
++    for (const pit::InRecord& inRecord : trigger->getInRecords()) {
++      faces.insert(&inRecord.getFace());
++    }
++  }
++
++  bool sent = false;
++  for (Face* face : faces) {
++    if (face->getId() == ingress.face.getId()) {
++      // do not reflect the Reflexive Interest back toward its sender
++      continue;
++    }
++    NFD_LOG_DEBUG("forwardReflexiveInterest interest=" << interest.getName()
++                  << " nonce=" << interest.getNonce() << " out=" << face->getId()
++                  << " via-template");
++    this->onOutgoingInterest(interest, *face, pitEntry);
++    sent = true;
++  }
++  if (sent) {
++    ++m_counters.nOutReflexiveInterests;
++  }
++  else {
++    NFD_LOG_DEBUG("forwardReflexiveInterest interest=" << interest.getName()
++                  << " nonce=" << interest.getNonce() << " no-egress-face");
++  }
++  return sent;
++}
++
+ void
+ Forwarder::onInterestFinalize(const shared_ptr<pit::Entry>& pitEntry)
+ {
+   NFD_LOG_DEBUG("onInterestFinalize interest=" << pitEntry->getName()
+                 << (pitEntry->isSatisfied ? " satisfied" : " unsatisfied"));
+ 
++  // Reflexive Forwarding: a Trigger Interest PIT entry that is satisfied or
++  // expires stops being a valid reverse path; drop it from the template table.
++  if (pitEntry->hasReflexivePrefix()) {
++    m_reflexiveTable.remove(pitEntry);
++  }
++
+   // Dead Nonce List insert if necessary
+   this->insertDeadNonceList(*pitEntry, nullptr);
+ 
+@@ -319,8 +432,23 @@ Forwarder::onIncomingData(const Data& data, const FaceEndpoint& ingress)
+     return;
+   }
+ 
+-  // CS insert
+-  m_cs.insert(data);
++  // Reflexive Forwarding: Trigger Data completes the enclosing exchange.
++  // Remove the corresponding template state immediately (draft Section 4.3.2:
++  // the template is erased when Trigger Data is received and forwarded).
++  for (const auto& pitEntry : pitMatches) {
++    if (pitEntry->hasReflexivePrefix()) {
++      NFD_LOG_DEBUG("onIncomingData in=" << ingress << " data=" << data.getName()
++                    << " reflexive-template-remove");
++      m_reflexiveTable.remove(pitEntry);
++    }
++  }
++
++  // CS insert: Reflexive Data (whose name starts with the Reflexive Name
++  // Segment) is not cached; its name is meaningful only within the enclosing
++  // exchange (draft Section 6.2.3 allows forwarders to skip caching).
++  if (!ndn::reflexive::isReflexiveName(data.getName())) {
++    m_cs.insert(data);
++  }
+ 
+   // when only one PIT entry is matched, trigger strategy: after receive Data
+   if (pitMatches.size() == 1) {
+@@ -395,6 +523,13 @@ Forwarder::onDataUnsolicited(const Data& data, const FaceEndpoint& ingress)
+ {
+   ++m_counters.nUnsolicitedData;
+ 
++  // Reflexive Forwarding: do not cache unsolicited Reflexive Data
++  if (ndn::reflexive::isReflexiveName(data.getName())) {
++    NFD_LOG_DEBUG("onDataUnsolicited in=" << ingress << " data=" << data.getName()
++                  << " reflexive-data-not-cached -> DROP");
++    return;
++  }
++
+   // accept to cache?
+   auto decision = m_unsolicitedDataPolicy->decide(ingress.face, data);
+   NFD_LOG_DEBUG("onDataUnsolicited in=" << ingress << " data=" << data.getName()
+@@ -474,6 +609,22 @@ Forwarder::onIncomingNack(const lp::Nack& nack, const FaceEndpoint& ingress)
+   NFD_LOG_DEBUG("onIncomingNack in=" << ingress << " nack=" << nack.getInterest().getName()
+                 << " reason=" << nack.getReason());
+ 
++  // Reflexive Forwarding (draft Section 6.1.2): a consumer rejects a Reflexive
++  // Interest with T_RETURN_PROHIBITED (Nack reason PROHIBITED). Delete the RNP
++  // from the Trigger Interest PIT entries and remove the template, so that no
++  // further Reflexive Interests reach the consumer.
++  if (nack.getReason() == lp::NackReason::PROHIBITED &&
++      ndn::reflexive::isReflexiveInterest(nack.getInterest())) {
++    const Name& name = nack.getInterest().getName();
++    auto* tmpl = m_reflexiveTable.find(name[0]);
++    if (tmpl != nullptr) {
++      NFD_LOG_DEBUG("onIncomingNack in=" << ingress << " nack=" << name
++                    << " reason=Prohibited delete-reflexive-template");
++      m_reflexiveTable.erase(tmpl);
++      ++m_counters.nProhibitedReflexiveNacks;
++    }
++  }
++
+   // record Nack on out-record
+   outRecord->setIncomingNack(nack);
+ 
+diff --git a/daemon/fw/forwarder.hpp b/daemon/fw/forwarder.hpp
+index a2f2af7..444a24f 100644
+--- a/daemon/fw/forwarder.hpp
++++ b/daemon/fw/forwarder.hpp
+@@ -38,6 +38,7 @@
+ #include "table/strategy-choice.hpp"
+ #include "table/dead-nonce-list.hpp"
+ #include "table/network-region-table.hpp"
++#include "table/reflexive-template.hpp"
+ 
+ namespace nfd {
+ 
+@@ -128,6 +129,12 @@ public:
+     return m_networkRegionTable;
+   }
+ 
++  pit::ReflexiveTemplateTable&
++  getReflexiveTemplateTable() noexcept
++  {
++    return m_reflexiveTable;
++  }
++
+   /** \brief Register handler for forwarder section of NFD configuration file.
+    */
+   void
+@@ -214,6 +221,15 @@ private:
+   void
+   setExpiryTimer(const shared_ptr<pit::Entry>& pitEntry, time::milliseconds duration);
+ 
++  /** \brief Reflexive Interest forwarding via the template table.
++   *  \return true if the Reflexive Interest was forwarded along a recorded
++   *          reverse path, in which case the normal strategy/FIB processing
++   *          must be skipped; false to fall through to normal processing.
++   */
++  bool
++  forwardReflexiveInterest(const Interest& interest, const FaceEndpoint& ingress,
++                           const shared_ptr<pit::Entry>& pitEntry);
++
+   /** \brief Insert Nonce to Dead Nonce List if necessary.
+    *  \param upstream if null, insert Nonces from all out-records;
+    *                  if not null, insert Nonce only on the out-records of this face
+@@ -251,6 +267,7 @@ private:
+   StrategyChoice     m_strategyChoice;
+   DeadNonceList      m_deadNonceList;
+   NetworkRegionTable m_networkRegionTable;
++  pit::ReflexiveTemplateTable m_reflexiveTable;
+ 
+   // allow Strategy (base class) to enter pipelines
+   friend ::nfd::fw::Strategy;
+diff --git a/daemon/table/pit-entry.hpp b/daemon/table/pit-entry.hpp
+index 321f5ea..d4dd8ed 100644
+--- a/daemon/table/pit-entry.hpp
++++ b/daemon/table/pit-entry.hpp
+@@ -28,9 +28,11 @@
+ 
+ #include "strategy-info-host.hpp"
+ 
++#include <ndn-cxx/name-component.hpp>
+ #include <ndn-cxx/util/scheduler.hpp>
+ 
+ #include <list>
++#include <optional>
+ 
+ namespace nfd {
+ 
+@@ -369,6 +371,49 @@ public: // out-record
+   void
+   deleteOutRecord(const Face& face);
+ 
++public: // reflexive forwarding
++  /**
++   * \brief Get the Reflexive Name Prefix associated with this entry, if any.
++   *
++   *  Set when the entry was created by a Trigger Interest carrying a
++   *  Reflexive Name Prefix (draft-irtf-icnrg-reflexive-forwarding).
++   */
++  const std::optional<name::Component>&
++  getReflexivePrefix() const noexcept
++  {
++    return m_reflexivePrefix;
++  }
++
++  /**
++   * \brief Check whether this entry is associated with a Reflexive Name Prefix.
++   */
++  bool
++  hasReflexivePrefix() const noexcept
++  {
++    return m_reflexivePrefix.has_value();
++  }
++
++  /**
++   * \brief Associate this entry with a Reflexive Name Prefix.
++   */
++  void
++  setReflexivePrefix(name::Component rnp)
++  {
++    m_reflexivePrefix = std::move(rnp);
++  }
++
++  /**
++   * \brief Remove the Reflexive Name Prefix association.
++   *
++   *  Called by the forwarder upon T_RETURN_PROHIBITED (Nack reason
++   *  PROHIBITED) so that no further Reflexive Interests are forwarded.
++   */
++  void
++  clearReflexivePrefix() noexcept
++  {
++    m_reflexivePrefix.reset();
++  }
++
+ public:
+   /** \brief Expiry timer.
+    *
+@@ -389,6 +434,7 @@ private:
+   shared_ptr<const Interest> m_interest;
+   InRecordCollection m_inRecords;
+   OutRecordCollection m_outRecords;
++  std::optional<name::Component> m_reflexivePrefix;
+ 
+   name_tree::Entry* m_nameTreeEntry = nullptr;
+ 

@@ -1,0 +1,74 @@
+diff --git a/ndn-cxx/encoding/tlv.hpp b/ndn-cxx/encoding/tlv.hpp
+index 85a13984..abdaea64 100644
+--- a/ndn-cxx/encoding/tlv.hpp
++++ b/ndn-cxx/encoding/tlv.hpp
+@@ -78,6 +78,7 @@ enum : uint32_t {
+   VersionNameComponent            = 54,
+   TimestampNameComponent          = 56,
+   SequenceNumNameComponent        = 58,
++  ReflexiveNameComponent          = 59,
+ 
+   CanBePrefix                     = 33,
+   MustBeFresh                     = 18,
+diff --git a/ndn-cxx/lp/nack-header.cpp b/ndn-cxx/lp/nack-header.cpp
+index a13692cd..3a865ab3 100644
+--- a/ndn-cxx/lp/nack-header.cpp
++++ b/ndn-cxx/lp/nack-header.cpp
+@@ -36,6 +36,8 @@ operator<<(std::ostream& os, NackReason reason)
+     return os << "Duplicate";
+   case NackReason::NO_ROUTE:
+     return os << "NoRoute";
++  case NackReason::PROHIBITED:
++    return os << "Prohibited";
+   default:
+     return os << "None";
+   }
+@@ -118,6 +120,7 @@ NackHeader::getReason() const
+   case NackReason::CONGESTION:
+   case NackReason::DUPLICATE:
+   case NackReason::NO_ROUTE:
++  case NackReason::PROHIBITED:
+     return m_reason;
+   default:
+     return NackReason::NONE;
+diff --git a/ndn-cxx/lp/nack-header.hpp b/ndn-cxx/lp/nack-header.hpp
+index 85178a66..2ca19549 100644
+--- a/ndn-cxx/lp/nack-header.hpp
++++ b/ndn-cxx/lp/nack-header.hpp
+@@ -37,6 +37,15 @@ enum class NackReason {
+   CONGESTION = 50,
+   DUPLICATE = 100,
+   NO_ROUTE = 150,
++  /**
++   * \brief The consumer rejects a Reflexive Interest and asks forwarders to
++   *        stop forwarding Reflexive Interests for the enclosing exchange.
++   *
++   * This is the NDN analogue of the CCNx T_RETURN_PROHIBITED Interest Return
++   * code in draft-irtf-icnrg-reflexive-forwarding Section 6.1.2. The value 160
++   * is an experimental assignment.
++   */
++  PROHIBITED = 160,
+ };
+ 
+ std::ostream&
+diff --git a/ndn-cxx/name-component.hpp b/ndn-cxx/name-component.hpp
+index b99619f7..7dfea864 100644
+--- a/ndn-cxx/name-component.hpp
++++ b/ndn-cxx/name-component.hpp
+@@ -460,6 +460,16 @@ public: // commonly used TLV-TYPEs
+     return type() == tlv::KeywordNameComponent;
+   }
+ 
++  /**
++   * @brief Check if the component is a ReflexiveNameComponent (experimental TLV type 59).
++   * @sa draft-irtf-icnrg-reflexive-forwarding
++   */
++  bool
++  isReflexive() const noexcept
++  {
++    return type() == tlv::ReflexiveNameComponent;
++  }
++
+ public: // comparison
+   [[nodiscard]] bool
+   empty() const noexcept

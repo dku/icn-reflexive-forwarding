@@ -1,0 +1,298 @@
+diff --git a/fw/fw/thread.go b/fw/fw/thread.go
+index a301f01..5b4845b 100644
+--- a/fw/fw/thread.go
++++ b/fw/fw/thread.go
+@@ -36,6 +36,15 @@ func HashNameToFwThread(name enc.Name) int {
+ 	if len(name) > 0 && name[0].Equal(enc.LOCALHOST) {
+ 		return 0
+ 	}
++	// Reflexive forwarding: Trigger Interests and Reflexive Interests must be
++	// processed by the same forwarding thread (draft Section 6.1.1 recommends
++	// steering them to one PIT shard); pin them to thread 0.
++	if name.IsReflexive() {
++		return 0
++	}
++	if _, ok := name.TriggerReflexivePrefix(); ok {
++		return 0
++	}
+ 	// to prevent negative modulos because we converted from uint to int
+ 	return int(name.Hash() % uint64(len(Threads)))
+ }
+@@ -65,6 +74,7 @@ type Thread struct {
+ 	pending       chan *defn.Pkt
+ 	pitCS         table.PitCsTable
+ 	strategies    map[uint64]Strategy
++	reflexive     *table.ReflexiveTable
+ 	deadNonceList *table.DeadNonceList
+ 	shouldQuit    chan interface{}
+ 	HasQuit       chan interface{}
+@@ -87,6 +97,7 @@ func NewThread(id int) *Thread {
+ 	t.pending = make(chan *defn.Pkt, CfgFwQueueSize())
+ 	t.pitCS = table.NewPitCS(t.finalizeInterest)
+ 	t.strategies = InstantiateStrategies(t)
++	t.reflexive = table.NewReflexiveTable()
+ 	t.deadNonceList = table.NewDeadNonceList()
+ 	t.shouldQuit = make(chan interface{}, 1)
+ 	t.HasQuit = make(chan interface{})
+@@ -261,8 +272,9 @@ func (t *Thread) processIncomingInterest(packet *defn.Pkt) {
+ 	if !isAlreadyPending {
+ 		core.Log.Trace(t, "Interest is not pending", "name", packet.Name)
+ 
+-		// Check CS for matching entry
+-		if t.pitCS.IsCsServing() {
++		// Check CS for matching entry (Reflexive Interests are not served from
++		// the CS, see the draft Section 4.6 step 1)
++		if t.pitCS.IsCsServing() && !interest.Name().IsReflexive() {
+ 			csEntry := t.pitCS.FindMatchingDataFromCS(interest)
+ 			if csEntry != nil {
+ 				// Update counters
+@@ -306,6 +318,21 @@ func (t *Thread) processIncomingInterest(packet *defn.Pkt) {
+ 		table.UpdateExpirationTimer(pitEntry, inRecord.ExpirationTime)
+ 	}
+ 
++	// Reflexive forwarding (draft-irtf-icnrg-reflexive-forwarding Section 4.6):
++	// a Trigger Interest carrying a Reflexive Name Prefix creates a template
++	// PIT entry keyed by the RNP; a Reflexive Interest is forwarded along the
++	// recorded reverse path instead of consulting the FIB and strategy.
++	if rnp, ok := interest.Name().TriggerReflexivePrefix(); ok {
++		pitEntry.SetReflexivePrefix(rnp)
++		t.reflexive.AddTrigger(rnp, pitEntry)
++		core.Log.Trace(t, "Reflexive template added", "name", packet.Name, "rnp", rnp.String())
++	}
++	if interest.Name().IsReflexive() && !isAlreadyPending {
++		if t.processReflexiveInterest(packet, pitEntry, incomingFace.FaceID()) {
++			return
++		}
++	}
++
+ 	// If NextHopFaceId set, forward to that face (if it exists) or drop
+ 	if hop, ok := packet.NextHopFaceID.Get(); ok {
+ 		if face := dispatch.GetFace(hop); face != nil {
+@@ -357,6 +384,59 @@ func (t *Thread) processIncomingInterest(packet *defn.Pkt) {
+ 	strategy.AfterReceiveInterest(packet, pitEntry, incomingFace.FaceID(), allowedNexthops)
+ }
+ 
++// processReflexiveInterest forwards a Reflexive Interest along the reverse
++// path recorded by the matching template PIT entry, bypassing the FIB and the
++// forwarding strategy (draft-irtf-icnrg-reflexive-forwarding Section 4.6).
++// It also applies the lifetime inflation of Section 6.1.2.
++// Returns true if the Interest was forwarded; false to fall through to
++// normal processing.
++func (t *Thread) processReflexiveInterest(
++	packet *defn.Pkt,
++	pitEntry table.PitEntry,
++	inFace uint64,
++) bool {
++	interest := packet.L3.Interest
++	rnp, ok := interest.Name().ReflexivePrefix()
++	if !ok {
++		return false
++	}
++
++	entry := t.reflexive.Find(rnp)
++	if entry == nil {
++		core.Log.Trace(t, "Reflexive Interest without template, normal processing", "name", packet.Name)
++		return false
++	}
++
++	// Lifetime inflation: extend each Trigger Interest PIT entry so that its
++	// remaining lifetime is at least 1.5 * IL_r.
++	now := time.Now()
++	riLifetime := interest.Lifetime().GetOr(4000 * time.Millisecond)
++	inflation := now.Add(riLifetime * 3 / 2)
++	for _, trigger := range entry.Triggers {
++		newExpiry := inflation
++		if trigger.ExpirationTime().After(newExpiry) {
++			newExpiry = trigger.ExpirationTime()
++		}
++		table.UpdateExpirationTimer(trigger, newExpiry)
++	}
++
++	// Forward over the recorded ingress face(s) of the Trigger Interest.
++	sent := false
++	for _, trigger := range entry.Triggers {
++		for face := range trigger.InRecords() {
++			if face == inFace {
++				// do not reflect the Reflexive Interest back toward its sender
++				continue
++			}
++			core.Log.Trace(t, "Reflexive Interest via template", "name", packet.Name, "faceid", face)
++			if t.processOutgoingInterest(packet, pitEntry, face, inFace) {
++				sent = true
++			}
++		}
++	}
++	return sent
++}
++
+ // (AI GENERATED DESCRIPTION): Forwards an Interest packet to the chosen outgoing face, updating the PIT entry’s out‑record, generating a PIT token, and enforcing HopLimit and anti‑loop rules before transmitting it.
+ func (t *Thread) processOutgoingInterest(
+ 	packet *defn.Pkt,
+@@ -412,6 +492,10 @@ func (t *Thread) processOutgoingInterest(
+ 
+ // (AI GENERATED DESCRIPTION): Finalizes an Interest by recording its nonces into the dead‑nonce list and, if the Interest was unsatisfied, incrementing the counter of unsatisfied Interests.
+ func (t *Thread) finalizeInterest(pitEntry table.PitEntry) {
++	// Reflexive forwarding: a satisfied or expired Trigger Interest PIT entry
++	// stops being a valid reverse path.
++	t.reflexive.Remove(pitEntry)
++
+ 	// Check for nonces to insert into dead nonce list
+ 	for _, outRecord := range pitEntry.OutRecords() {
+ 		t.deadNonceList.Insert(pitEntry.EncName(), outRecord.LatestNonce)
+@@ -453,8 +537,9 @@ func (t *Thread) processIncomingData(packet *defn.Pkt) {
+ 		return
+ 	}
+ 
+-	// Add to Content Store
+-	if t.pitCS.IsCsAdmitting() {
++	// Add to Content Store (Reflexive Data is not cached; its name is
++	// meaningful only within the enclosing exchange, draft Section 6.2.3)
++	if t.pitCS.IsCsAdmitting() && !data.NameV.IsReflexive() {
+ 		t.pitCS.InsertData(data, packet.Raw.Join())
+ 	}
+ 
+@@ -466,6 +551,15 @@ func (t *Thread) processIncomingData(packet *defn.Pkt) {
+ 		return
+ 	}
+ 
++	// Reflexive forwarding: Trigger Data completes the enclosing exchange.
++	// Remove the corresponding template state.
++	for _, pitEntry := range pitEntries {
++		if pitEntry.HasReflexivePrefix() {
++			t.reflexive.Remove(pitEntry)
++			core.Log.Trace(t, "Reflexive template removed", "name", packet.Name)
++		}
++	}
++
+ 	// Get strategy for name
+ 	strategyName := table.FibStrategyTable.FindStrategyEnc(data.NameV)
+ 	strategy := t.strategies[strategyName.Hash()]
+diff --git a/fw/table/pit-cs.go b/fw/table/pit-cs.go
+index 3459939..f1bc1de 100644
+--- a/fw/table/pit-cs.go
++++ b/fw/table/pit-cs.go
+@@ -60,6 +60,13 @@ type PitEntry interface {
+ 	// Interests must match in terms of Forwarding Hint to be aggregated in PIT.
+ 	ForwardingHintNew() enc.Name
+ 
++	// Reflexive forwarding (draft-irtf-icnrg-reflexive-forwarding):
++	// the Reflexive Name Prefix of the Trigger Interest that created this entry.
++	ReflexivePrefix() (enc.Component, bool)
++	SetReflexivePrefix(prefix enc.Component)
++	ClearReflexivePrefix()
++	HasReflexivePrefix() bool
++
+ 	InRecords() map[uint64]*PitInRecord   // Key is face ID
+ 	OutRecords() map[uint64]*PitOutRecord // Key is face ID
+ 
+@@ -94,6 +101,8 @@ type basePitEntry struct {
+ 	expirationTime time.Time
+ 	satisfied      bool
+ 
++	reflexivePrefix *enc.Component
++
+ 	token uint32
+ }
+ 
+@@ -207,6 +216,31 @@ func (bpe *basePitEntry) ForwardingHintNew() enc.Name {
+ 	return bpe.forwardingHintNew
+ }
+ 
++// ReflexivePrefix returns the RNP of the Trigger Interest that created this
++// entry, and whether one is associated.
++func (bpe *basePitEntry) ReflexivePrefix() (enc.Component, bool) {
++	if bpe.reflexivePrefix == nil {
++		return enc.Component{}, false
++	}
++	return *bpe.reflexivePrefix, true
++}
++
++// SetReflexivePrefix associates this entry with a Reflexive Name Prefix.
++func (bpe *basePitEntry) SetReflexivePrefix(prefix enc.Component) {
++	prefixCopy := prefix
++	bpe.reflexivePrefix = &prefixCopy
++}
++
++// ClearReflexivePrefix removes the Reflexive Name Prefix association.
++func (bpe *basePitEntry) ClearReflexivePrefix() {
++	bpe.reflexivePrefix = nil
++}
++
++// HasReflexivePrefix reports whether a Reflexive Name Prefix is associated.
++func (bpe *basePitEntry) HasReflexivePrefix() bool {
++	return bpe.reflexivePrefix != nil
++}
++
+ // (AI GENERATED DESCRIPTION): Returns the map of incoming PIT records associated with this entry.
+ func (bpe *basePitEntry) InRecords() map[uint64]*PitInRecord {
+ 	return bpe.inRecords
+diff --git a/std/encoding/component.go b/std/encoding/component.go
+index b2d8f1a..cdb4760 100644
+--- a/std/encoding/component.go
++++ b/std/encoding/component.go
+@@ -20,6 +20,9 @@ const (
+ 	TypeVersionNameComponent            TLNum = 0x36
+ 	TypeTimestampNameComponent          TLNum = 0x38
+ 	TypeSequenceNumNameComponent        TLNum = 0x3a
++	// ReflexiveNameComponent is the Reflexive Name Segment of
++	// draft-irtf-icnrg-reflexive-forwarding (experimental assignment 0x3b).
++	TypeReflexiveNameComponent TLNum = 0x3b
+ )
+ 
+ const (
+@@ -151,6 +154,12 @@ func (c Component) Compare(rhs ComponentPattern) int {
+ 	return bytes.Compare(c.Val, rc.Val)
+ }
+ 
++// IsReflexive returns true if this component is a ReflexiveNameComponent
++// (the Reflexive Name Segment of draft-irtf-icnrg-reflexive-forwarding).
++func (c Component) IsReflexive() bool {
++	return c.Typ == TypeReflexiveNameComponent
++}
++
+ // NumberVal returns the value of the component as a number
+ func (c Component) NumberVal() uint64 {
+ 	ret := uint64(0)
+diff --git a/std/encoding/name_pattern.go b/std/encoding/name_pattern.go
+index 69570e6..cc56c85 100644
+--- a/std/encoding/name_pattern.go
++++ b/std/encoding/name_pattern.go
+@@ -182,6 +182,38 @@ func (n Name) PrefixHash() []uint64 {
+ 	return ret
+ }
+ 
++// IsReflexive returns true if the name is a Reflexive Name, i.e. its first
++// (highest-order) component is a ReflexiveNameComponent
++// (draft-irtf-icnrg-reflexive-forwarding Section 4.3).
++func (n Name) IsReflexive() bool {
++	return len(n) > 0 && n[0].IsReflexive()
++}
++
++// ReflexivePrefix returns the leading ReflexiveNameComponent of a Reflexive
++// Name, and whether it exists.
++func (n Name) ReflexivePrefix() (Component, bool) {
++	if n.IsReflexive() {
++		return n[0], true
++	}
++	return Component{}, false
++}
++
++// TriggerReflexivePrefix returns the trailing ReflexiveNameComponent of a
++// Trigger Name (the Reflexive Name Prefix carried in the Trigger Interest,
++// approach 1 of the draft Section 4.3.1), and whether it exists.
++func (n Name) TriggerReflexivePrefix() (Component, bool) {
++	if len(n) > 0 && n[len(n)-1].IsReflexive() {
++		return n[len(n)-1], true
++	}
++	return Component{}, false
++}
++
++// AppendReflexiveComponent appends a ReflexiveNameComponent carrying value to
++// a shallow copy of the name, making it a Trigger Name.
++func (n Name) AppendReflexiveComponent(value []byte) Name {
++	return n.Append(Component{Typ: TypeReflexiveNameComponent, Val: value})
++}
++
+ // NameFromStr parses a URI string into a Name
+ func NameFromStr(s string) (Name, error) {
+ 	strs := strings.Split(s, "/")
