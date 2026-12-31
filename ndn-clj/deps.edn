@@ -1,0 +1,14 @@
+{:paths ["src"]
+ :deps {org.clojure/clojure {:mvn/version "1.12.4"}
+        ;; icn-clj (MIT, https://github.com/dku/icn-clj) provides the NDN
+        ;; wire format, faces, and generic typed name components that the
+        ;; NDN-RF/1 port builds on. Pinned to a known-good revision.
+        icn-clj/icn-clj {:git/url "https://github.com/dku/icn-clj"
+                         :git/sha "adf15de77017a648aaae36460cfa990ba6c0e55f"}}
+ :aliases
+ {:test {:extra-paths ["test"]
+         :main-opts ["-m" "rf.test-runner"]}
+  :rf-producer {:extra-paths ["examples"]
+                :main-opts ["-m" "rf-producer"]}
+  :rf-consumer {:extra-paths ["examples"]
+                :main-opts ["-m" "rf-consumer"]}}}

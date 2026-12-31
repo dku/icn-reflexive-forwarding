@@ -2,12 +2,15 @@
 
 Reflexive Forwarding for NDN, implementing the latest revision of
 **draft-irtf-icnrg-reflexive-forwarding** (Oran, Kutscher, Asaeda, Calvert,
-September 2025) in three places:
+September 2025) in four places:
 
 * **ndn-cxx** — protocol support in the C++ library,
 * **NFD** — forwarder behavior in the NDN Forwarding Daemon (C++),
 * **NDNd** — protocol support plus forwarder behavior in the NDNd (formerly
-  ndn-go) Go implementation.
+  ndn-go) Go implementation,
+* **icn-clj** — a Clojure implementation of the NDN-RF/1 wire profile in
+  `ndn-clj/`, built on the [icn-clj](https://github.com/dku/icn-clj) NDN
+  library and interop-tested against the Go reference apps.
 
 The draft leaves the NDN packet encoding open ("TBD"); this repository pins an
 experimental profile, **NDN-RF/1**, documented in [PROFILE.md](PROFILE.md).
